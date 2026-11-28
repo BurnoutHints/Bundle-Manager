@@ -46,7 +46,16 @@ public class WorldPainter2D : IEntryData
     // In lookup order
     public Region[] Regions { get; private set; }
 
-    public byte this[int x, int y] => data[cells + y * Width + x];
+    public byte this[int x, int y]
+    {
+        get => data[cells + y * Width + x];
+        set => data[cells + y * Width + x] = value;
+    }
+
+    public Span<byte> Grid => data.AsSpan(cells, Width * Height);
+
+    // The named values, then Outside
+    public IEnumerable<byte> Values => Enumerable.Range(0, names.Length).Select(v => (byte)v).Append(Outside);
 
     public string Label(byte value) => value == Outside
         ? "Outside"
@@ -55,7 +64,10 @@ public class WorldPainter2D : IEntryData
             : $"{value}";
 
     // WorldMap2D::GetValue's cell for a world position
-    public Point? Cell(float x, float z)
+    public Point? Cell(float x, float z) => Locate(x, z)?.Cell;
+
+    // The cell and the cells of the region it was found in
+    public (Point Cell, Rectangle Region)? Locate(float x, float z)
     {
         foreach (Region region in Regions)
         {
@@ -66,11 +78,37 @@ public class WorldPainter2D : IEntryData
 
             int column = (int)(region.Cells.Width * ((x - world.X) / world.Width) + region.Cells.X), row = (int)(region.Cells.Height * ((z - world.Y) / world.Height) + region.Cells.Y);
             return column >= 0 && column < Width && row >= 0 && row < Height
-                ? new(column, row)
+                ? (new(column, row), region.Cells)
                 : null;
         }
 
         return null;
+    }
+
+    // Sets the cells within radius (in cells) of the one at a world position, inside that position's region
+    // (a neighbouring cell of another region isn't nearby in the world). Returns the cells that changed.
+    public List<Point> Paint(float x, float z, float radius, byte value)
+    {
+        List<Point> changed = [];
+
+        if (Locate(x, z) is not { } hit)
+            return changed;
+
+        int reach = (int)radius;
+
+        for (int dy = -reach; dy <= reach; dy++)
+            for (int dx = -reach; dx <= reach; dx++)
+            {
+                Point cell = new(hit.Cell.X + dx, hit.Cell.Y + dy);
+
+                if (dx * dx + dy * dy > radius * radius || !hit.Region.Contains(cell) || cell.X >= Width || cell.Y >= Height || this[cell.X, cell.Y] == value)
+                    continue;
+
+                this[cell.X, cell.Y] = value;
+                changed.Add(cell);
+            }
+
+        return changed;
     }
 
     public bool Read(BundleEntry entry, ILoader loader = null)
@@ -113,7 +151,6 @@ public class WorldPainter2D : IEntryData
         return true;
     }
 
-    // The viewer doesn't change anything
     public bool Write(BundleEntry entry)
     {
         entry.SetPrimary(data, entry.GetImports());
@@ -125,13 +162,42 @@ public class WorldPainter2D : IEntryData
     public IEntryEditor GetEditor(BundleEntry entry) => new WorldPainter2DView(this, entry);
 }
 
-// The map top-down with each region at its world rectangle, a legend, and the value under the cursor
+// The map top-down with each region at its world rectangle, a legend, and the value under the cursor.
+// Left-drag paints the legend's selected value, right-click picks the value under the cursor, Ctrl+Z undoes a stroke.
 public sealed class WorldPainter2DView : Form, IEntryEditor
 {
     private readonly WorldPainter2D map;
+    private readonly BundleEntry entry;
     private readonly Bitmap image;
     private readonly RectangleF world;
     private readonly Dictionary<byte, PointF> centres = [];
+    private readonly Dictionary<byte, ListViewItem> rows = [];
+    private readonly List<byte[]> undo = [];
+    private byte brush;
+    private Point? stroke; // last painted point while the left button is down
+    private bool strokeChanged;
+
+    private readonly NumericUpDown brushSize = new()
+    {
+        Minimum = 1,
+        Maximum = 64,
+        Value = 3,
+        Width = 60
+    };
+
+    private readonly ListView legend = new()
+    {
+        Dock = DockStyle.Fill,
+        View = View.Details,
+        FullRowSelect = true,
+        MultiSelect = false,
+        HideSelection = false,
+        HeaderStyle = ColumnHeaderStyle.Nonclickable,
+        SmallImageList = new()
+        {
+            ImageSize = new(14, 14)
+        }
+    };
 
     private readonly Label status = new()
     {
@@ -154,25 +220,110 @@ public sealed class WorldPainter2DView : Form, IEntryEditor
         BackColor = Color.FromArgb(24, 24, 28)
     };
 
-    public WorldPainter2DView(WorldPainter2D initialMap, BundleEntry entry)
+    public WorldPainter2DView(WorldPainter2D initialMap, BundleEntry initialEntry)
     {
         map = initialMap;
+        entry = initialEntry;
         world = map.Regions.Select(r => r.World).Aggregate(RectangleF.Union);
         image = new(map.Width, map.Height, PixelFormat.Format32bppArgb);
-        int[] pixels = new int[map.Width * map.Height];
+
+        legend.Columns.Add("Value", 190);
+        legend.Columns.Add("Cells", 60, HorizontalAlignment.Right);
+
+        // Every paintable value, plus any unnamed one already in the grid
+        foreach (byte value in map.Values.Union(Enumerable.Range(0, map.Width * map.Height).Select(i => map[i % map.Width, i / map.Width])).Order())
+        {
+            Bitmap swatch = new(14, 14);
+            using (Graphics g = Graphics.FromImage(swatch))
+                g.Clear(value == WorldPainter2D.Outside
+                    ? Color.Black
+                    : Colour(value));
+
+            legend.SmallImageList.Images.Add(swatch);
+            rows[value] = legend.Items.Add(new ListViewItem([map.Label(value), ""], legend.SmallImageList.Images.Count - 1)
+            {
+                Tag = value
+            });
+        }
+
+        Rebuild(true);
+        legend.SelectedIndexChanged += (_, _) =>
+        {
+            if (legend.SelectedItems.Count > 0)
+                brush = (byte)legend.SelectedItems[0].Tag;
+        };
+
+        rows[0].Selected = true;
+
+        FlowLayoutPanel brushRow = new()
+        {
+            Dock = DockStyle.Bottom,
+            Height = 30
+        };
+
+        brushRow.Controls.AddRange([new Label
+        {
+            Text = "Brush size (cells)",
+            AutoSize = true,
+            Margin = new(3, 7, 3, 0)
+        }, brushSize]);
+
+        Panel side = new()
+        {
+            Dock = DockStyle.Right,
+            Width = 280
+        };
+
+        side.Controls.AddRange([legend, labels, brushRow]);
+        Controls.AddRange([canvas, side, status]);
+        typeof(Panel).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(canvas, true);
+        canvas.Paint += (_, e) => Draw(e.Graphics);
+        canvas.Resize += (_, _) => canvas.Invalidate();
+        canvas.MouseDown += (_, e) => Press(e);
+        canvas.MouseMove += (_, e) => Drag(e);
+        canvas.MouseUp += (_, e) => Release();
+        canvas.MouseCaptureChanged += (_, _) => Release();
+        labels.CheckedChanged += (_, _) => canvas.Invalidate();
+        KeyPreview = true;
+        KeyDown += (_, e) =>
+        {
+            if (e.Control && e.KeyCode == Keys.Z)
+                Undo();
+        };
+
+        status.Text = $"{map.Width}x{map.Height} cells. " + string.Join("; ", map.Regions.Select(r => $"{r.Name}: X {r.World.Left:0}..{r.World.Right:0}, Z {r.World.Top:0}..{r.World.Bottom:0}"))
+            + ". Left-drag paints the selected value, right-click picks one, Ctrl+Z undoes.";
+        Text = $"World painter — {map.Name ?? $"{entry.ID:X8}"}";
+        ClientSize = new(1200, 760);
+        StartPosition = FormStartPosition.CenterParent;
+        Disposed += (_, _) => image.Dispose();
+    }
+
+    // Redraws the bitmap (all of it, or not at all when strokes already set their cells), the cell counts and the name positions
+    private void Rebuild(bool pixels)
+    {
         Dictionary<byte, int> counts = [];
 
-        for (int y = 0; y < map.Height; y++)
-            for (int x = 0; x < map.Width; x++)
-            {
-                byte value = map[x, y];
-                pixels[y * map.Width + x] = Colour(value).ToArgb();
-                counts[value] = counts.GetValueOrDefault(value) + 1;
-            }
+        for (int i = 0; i < map.Width * map.Height; i++)
+        {
+            byte value = map[i % map.Width, i / map.Width];
+            counts[value] = counts.GetValueOrDefault(value) + 1;
+        }
 
-        BitmapData bits = image.LockBits(new(0, 0, map.Width, map.Height), ImageLockMode.WriteOnly, image.PixelFormat);
-        Marshal.Copy(pixels, 0, bits.Scan0, pixels.Length);
-        image.UnlockBits(bits);
+        if (pixels)
+        {
+            int[] argb = new int[map.Width * map.Height];
+
+            for (int i = 0; i < argb.Length; i++)
+                argb[i] = Colour(map[i % map.Width, i / map.Width]).ToArgb();
+
+            BitmapData bits = image.LockBits(new(0, 0, map.Width, map.Height), ImageLockMode.WriteOnly, image.PixelFormat);
+            Marshal.Copy(argb, 0, bits.Scan0, argb.Length);
+            image.UnlockBits(bits);
+        }
+
+        foreach ((byte value, ListViewItem row) in rows)
+            row.SubItems[1].Text = $"{counts.GetValueOrDefault(value)}";
 
         // Name each value at the middle of the cells the game can reach
         Dictionary<byte, (int Count, double X, double Z)> sums = [];
@@ -191,53 +342,100 @@ public sealed class WorldPainter2DView : Form, IEntryEditor
                     sums[map[x, y]] = (count + 1, sx + worldX, sz + worldZ);
                 }
 
+        centres.Clear();
+
         foreach ((byte value, (int count, double x, double z)) in sums)
             centres[value] = new((float)(x / count), (float)(z / count));
 
-        ListView legend = new()
+        canvas.Invalidate();
+    }
+
+    private PointF? ToWorld(Point point)
+    {
+        (float Scale, PointF Offset) t = Transform();
+        return t.Scale <= 0
+            ? null
+            : new((point.X - t.Offset.X) / t.Scale, (point.Y - t.Offset.Y) / t.Scale);
+    }
+
+    private void Press(MouseEventArgs e)
+    {
+        if (ToWorld(e.Location) is not PointF at)
+            return;
+
+        if (e.Button == MouseButtons.Right && map.Cell(at.X, at.Y) is Point cell)
         {
-            Dock = DockStyle.Fill,
-            View = View.Details,
-            FullRowSelect = true,
-            HeaderStyle = ColumnHeaderStyle.Nonclickable,
-            SmallImageList = new()
-            {
-                ImageSize = new(14, 14)
-            }
-        };
-
-        legend.Columns.Add("Value", 190);
-        legend.Columns.Add("Cells", 60, HorizontalAlignment.Right);
-
-        foreach ((byte value, int count) in counts.OrderBy(v => v.Key))
+            rows[map[cell.X, cell.Y]].Selected = true;
+            rows[map[cell.X, cell.Y]].EnsureVisible();
+        }
+        else if (e.Button == MouseButtons.Left)
         {
-            Bitmap swatch = new(14, 14);
-            using (Graphics g = Graphics.FromImage(swatch))
-                g.Clear(Colour(value));
+            undo.Add(map.Grid.ToArray());
 
-            legend.SmallImageList.Images.Add(swatch);
-            legend.Items.Add(new ListViewItem([map.Label(value), $"{count}"], legend.SmallImageList.Images.Count - 1));
+            if (undo.Count > 100)
+                undo.RemoveAt(0);
+
+            stroke = e.Location;
+            strokeChanged = PaintAt(at);
+        }
+    }
+
+    private void Drag(MouseEventArgs e)
+    {
+        Hover(e.Location);
+
+        if (stroke is not Point from)
+            return;
+
+        // Fill the gap a fast drag leaves between mouse events
+        int steps = Math.Max(1, Math.Max(Math.Abs(e.X - from.X), Math.Abs(e.Y - from.Y)) / 2);
+
+        for (int i = 1; i <= steps; i++)
+            if (ToWorld(new(from.X + (e.X - from.X) * i / steps, from.Y + (e.Y - from.Y) * i / steps)) is PointF at)
+                strokeChanged |= PaintAt(at);
+
+        stroke = e.Location;
+    }
+
+    private void Release()
+    {
+        if (stroke == null)
+            return;
+
+        stroke = null;
+
+        if (!strokeChanged)
+        {
+            undo.RemoveAt(undo.Count - 1);
+            return;
         }
 
-        Panel side = new()
-        {
-            Dock = DockStyle.Right,
-            Width = 280
-        };
+        Rebuild(false);
+        map.Write(entry);
+    }
 
-        side.Controls.AddRange([legend, labels]);
-        Controls.AddRange([canvas, side, status]);
-        typeof(Panel).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(canvas, true);
-        canvas.Paint += (_, e) => Draw(e.Graphics);
-        canvas.Resize += (_, _) => canvas.Invalidate();
-        canvas.MouseMove += (_, e) => Hover(e.Location);
-        labels.CheckedChanged += (_, _) => canvas.Invalidate();
-        status.Text = $"{map.Width}x{map.Height} cells. " + string.Join("; ", map.Regions.Select(r => $"{r.Name}: X {r.World.Left:0}..{r.World.Right:0}, Z {r.World.Top:0}..{r.World.Bottom:0}"))
-            + ". Point at the map to read a cell.";
-        Text = $"World painter — {map.Name ?? $"{entry.ID:X8}"}";
-        ClientSize = new(1200, 760);
-        StartPosition = FormStartPosition.CenterParent;
-        Disposed += (_, _) => image.Dispose();
+    private bool PaintAt(PointF at)
+    {
+        List<Point> changed = map.Paint(at.X, at.Y, (float)brushSize.Value / 2, brush);
+
+        foreach (Point cell in changed)
+            image.SetPixel(cell.X, cell.Y, Colour(brush));
+
+        if (changed.Count > 0)
+            canvas.Invalidate();
+
+        return changed.Count > 0;
+    }
+
+    private void Undo()
+    {
+        if (stroke != null || undo.Count == 0)
+            return;
+
+        undo[^1].CopyTo(map.Grid);
+        undo.RemoveAt(undo.Count - 1);
+        Rebuild(true);
+        map.Write(entry);
     }
 
     private static Color Colour(byte value) => value == WorldPainter2D.Outside
